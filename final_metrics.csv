@@ -1,0 +1,33 @@
+Model,Technique,Precision,Recall,F1-Score
+GPT-4o,Chain-of-T,0.377,0.793,0.511
+GPT-4o,F-S + C-o-T,0.412,0.712,0.522
+GPT-4o,Few-Shot,0.36,0.321,0.34
+GPT-4o,Per + C-o-T,0.374,0.702,0.488
+GPT-4o,Per + F-S,0.434,0.933,0.593
+GPT-4o,Per + Z-S,0.382,0.737,0.503
+GPT-4o,Persona,0.398,0.789,0.529
+GPT-4o,Zero-Shot,0.356,0.649,0.46
+Gemini,Chain-of-T,0.325,0.667,0.437
+Gemini,F-S + C-o-T,0.31,0.621,0.414
+Gemini,Few-Shot,0.252,0.473,0.329
+Gemini,Per + C-o-T,0.299,0.69,0.417
+Gemini,Per + F-S,0.292,0.702,0.412
+Gemini,Per + Z-S,0.219,0.276,0.244
+Gemini,Persona,0.252,0.672,0.366
+Gemini,Zero-Shot,0.316,0.649,0.425
+Groq-Llama3.3-70b,Chain-of-T,0.481,0.644,0.551
+Groq-Llama3.3-70b,F-S + C-o-T,0.345,0.509,0.411
+Groq-Llama3.3-70b,Few-Shot,0.46,0.418,0.438
+Groq-Llama3.3-70b,Per + C-o-T,0.449,0.772,0.568
+Groq-Llama3.3-70b,Per + F-S,0.484,0.746,0.587
+Groq-Llama3.3-70b,Per + Z-S,0.477,0.737,0.579
+Groq-Llama3.3-70b,Persona,0.427,0.614,0.504
+Groq-Llama3.3-70b,Zero-Shot,0.488,0.737,0.587
+LLaMA-3.1-8B,Chain-of-T,0.36,0.458,0.403
+LLaMA-3.1-8B,F-S + C-o-T,0.391,0.439,0.413
+LLaMA-3.1-8B,Few-Shot,0.444,0.364,0.4
+LLaMA-3.1-8B,Per + C-o-T,0.371,0.441,0.403
+LLaMA-3.1-8B,Per + F-S,0.379,0.439,0.407
+LLaMA-3.1-8B,Per + Z-S,0.366,0.441,0.4
+LLaMA-3.1-8B,Persona,0.365,0.466,0.409
+LLaMA-3.1-8B,Zero-Shot,0.397,0.439,0.417

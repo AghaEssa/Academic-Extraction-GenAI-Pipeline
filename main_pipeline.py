@@ -3,8 +3,8 @@
 main_pipeline.py
 
 End-to-end pipeline for Academic Information Extraction.
-Integrates Gemini, GPT, Claude, LLaMA, and Cohere.
-Evaluates against 'Gold Values' using strict keyword matching.
+Integrates Gemini, GPT, LLaMA, and Groq (Cohere Removed).
+Evaluates using Precision, Recall, and F1-score across multiple prompting techniques.
 """
 
 import os
@@ -15,6 +15,7 @@ import pandas as pd
 import requests
 import numpy as np
 import warnings
+import matplotlib.pyplot as plt
 from typing import List, Optional, Dict, Callable
 from dotenv import load_dotenv
 
@@ -25,13 +26,9 @@ try:
 except ImportError:
     OpenAI = None
 try:
-    import anthropic
+    from groq import Groq
 except ImportError:
-    anthropic = None
-try:
-    import cohere
-except ImportError:
-    cohere = None
+    Groq = None
 
 # Metrics
 from sklearn.metrics import precision_score, recall_score, f1_score
@@ -45,21 +42,24 @@ TEMPERATURE = float(os.environ.get("OPENAI_TEMPERATURE", "0.2"))
 RATE_SLEEP = float(os.environ.get("OPENAI_RATE_SLEEP", "1.0"))
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_BASE_SECONDS = float(os.environ.get("RETRY_BASE_SECONDS", "5.0"))
-MAX_ROWS = 0  # 0 = All rows
+MAX_ROWS = 2  # Set to 0 for all rows, 5 for testing
 
 # API Keys
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 HF_TOKEN = os.environ.get("HF_TOKEN")
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
-COHERE_API_KEY = os.environ.get("COHERE_API_KEY")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
 
 # Models
-OPENAI_MODEL = "gpt-4o-mini"
+# Models
+OPENAI_MODEL = "gpt-4o" # Latest available stable version (GPT-5 is not public)
 GEMINI_MODEL = "gemini-1.5-flash"
-CLAUDE_MODEL = "claude-3-5-sonnet-20241022"
-COHERE_MODEL = "command"
+GROQ_MODEL = "llama-3.3-70b-versatile" # Groq hosted model
 HF_LLAMA_MODEL = os.environ.get("HF_LLAMA_MODEL", "meta-llama/Llama-3.1-8B-Instruct")
+
+# ... (omitted lines)
+
+
 
 # ---------- Clients Setup ----------
 # Gemini
@@ -74,15 +74,10 @@ oa_client = None
 if OPENAI_API_KEY and OpenAI:
     oa_client = OpenAI(api_key=OPENAI_API_KEY)
 
-# Claude
-claude_client = None
-if ANTHROPIC_API_KEY and anthropic:
-    claude_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-
-# Cohere
-cohere_client = None
-if COHERE_API_KEY and cohere:
-    cohere_client = cohere.Client(COHERE_API_KEY)
+# Groq
+groq_client = None
+if GROQ_API_KEY and Groq:
+    groq_client = Groq(api_key=GROQ_API_KEY)
 
 # HuggingFace
 HF_CHAT_URL = "https://router.huggingface.co/v1/chat/completions"
@@ -108,28 +103,83 @@ def _retry_call(fn: Callable[[], str]) -> str:
             print(f"[WARN] Retrying ({attempt}/{MAX_RETRIES})... Error: {e}")
             time.sleep(sleep_s)
 
-def build_prompt(abstract: str) -> str:
+# ---------- Prompting Strategies ----------
+def build_prompt(abstract: str, technique: str) -> str:
     """
-    Constructs a Few-Shot prompt to standardize output.
-    This prompt structure is proven to work well for JSON extraction.
+    Constructs prompts based on the selected technique.
+    Techniques:
+      1. Zero-Shot: Direct instruction, no examples.
+      2. Persona: Role definition + instructions.
+      3. Combined: Persona + Few-Shot example.
     """
-    return (
-        "You are an expert academic research assistant.\n"
+    base_instruction = (
         "Analyze the following abstract and extract key information into a strict JSON format.\n"
-        "Your task is to identify the 'Gold Values' (Keywords) along with other details.\n\n"
-        "Output ONLY raw JSON with these exact keys:\n"
+        "Output ONLY raw JSON (no markdown fences) with these exact keys:\n"
         "- problem_statement\n"
         "- objective\n"
         "- methodology\n"
         "- metrics\n"
         "- findings_summary\n"
-        "- keywords (Extract top 5-7 specific technical keywords)\n\n"
-        "Example:\n"
-        "TEXT: We propose a Genetic Algorithm (GA) for the Traveling Salesperson Problem (TSP) using a new crossover operator. Tested on TSPLIB, it achieved 99% accuracy.\n"
-        'OUTPUT: {"problem_statement": "TSP complexity", "objective": "Optimize TSP solution", "methodology": "Genetic Algorithm with new crossover", "metrics": "Accuracy", "findings_summary": "99% accuracy on TSPLIB", "keywords": "Genetic Algorithm, TSP, Crossover Operator, TSPLIB, Optimization"}\n\n'
-        f"TEXT:\n{abstract}\n"
-        "OUTPUT:"
+        "- keywords (Extract top 5-7 specific technical keywords)\n"
     )
+    
+    persona_text = "You are an expert academic research assistant specializing in Software Engineering.\n"
+    
+    example_text = (
+        "Example:\n"
+        "TEXT: We propose a Genetic Algorithm (GA) for the Traveling Salesperson Problem (TSP). Tested on TSPLIB, it achieved 99% accuracy.\n"
+        'OUTPUT: {"problem_statement": "TSP complexity", "objective": "Optimize TSP solution", "methodology": "Genetic Algorithm", "metrics": "Accuracy", "findings_summary": "99% accuracy on TSPLIB", "keywords": "Genetic Algorithm, TSP, TSPLIB, Optimization"}\n\n'
+    )
+    
+    cot_instruction = "Think step-by-step to identify the key information before formatting it into JSON. Your thought process should not be in the output, only the JSON.\n"
+
+    # --- Components ---
+    # 1. Zero-Shot
+    if technique == "Zero-Shot":
+        return f"{base_instruction}\nTEXT:\n{abstract}\nOUTPUT:"
+    
+    # 2. Persona (Individual) - Same as Persona+Zero-Shot but listed efficiently to match supervisor request
+    elif technique == "Persona":
+        return f"{persona_text}\n{base_instruction}\nTEXT:\n{abstract}\nOUTPUT:"
+
+    # 3. Few-Shot (Individual)
+    elif technique == "Few-Shot":
+        return f"{base_instruction}\n{example_text}TEXT:\n{abstract}\nOUTPUT:"
+    
+    # 4. Chain-of-Thought (Individual)
+    elif technique == "Chain-of-Thought":
+        return f"{base_instruction}\n{cot_instruction}\nTEXT:\n{abstract}\nOUTPUT:"
+
+    # --- Combined ---
+    # 5. Persona + Zero-Shot (Same structure as 'Persona' but explicitly labelled)
+    elif technique == "Persona+Zero-Shot":
+        return f"{persona_text}\n{base_instruction}\nTEXT:\n{abstract}\nOUTPUT:"
+
+    # 6. Persona + Few-Shot
+    elif technique == "Persona+Few-Shot":
+        return f"{persona_text}\n{base_instruction}\n{example_text}TEXT:\n{abstract}\nOUTPUT:"
+
+    # 7. Persona + Chain-of-Thought
+    elif technique == "Persona+Chain-of-Thought":
+        return f"{persona_text}\n{base_instruction}\n{cot_instruction}\nTEXT:\n{abstract}\nOUTPUT:"
+    
+    # 8. Few-Shot + Chain-of-Thought
+    elif technique == "Few-Shot+Chain-of-Thought":
+        return f"{base_instruction}\n{example_text}{cot_instruction}\nTEXT:\n{abstract}\nOUTPUT:"
+    
+    return f"{base_instruction}\nTEXT:\n{abstract}\nOUTPUT:" # Fallback
+
+def clean_json_response(response_text: str) -> str:
+    """
+    Cleans model output to ensure valid JSON parsing.
+    Removes markdown code blocks (```json ... ```) and leading/trailing whitespace.
+    """
+    cleaned = response_text.strip()
+    # Remove markdown code blocks if present
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
 
 # ---------- Model Callers ----------
 def call_gpt(prompt: str) -> str:
@@ -140,42 +190,65 @@ def call_gpt(prompt: str) -> str:
             messages=[{"role": "user", "content": prompt}],
             temperature=TEMPERATURE
         )
-        return resp.choices[0].message.content.strip()
+        return clean_json_response(resp.choices[0].message.content)
     return _retry_call(_do)
 
 def call_gemini(prompt: str) -> str:
     if not GOOGLE_API_KEY: return "[SKIP]"
-    def _do():
-        model = genai.GenerativeModel(GEMINI_MODEL)
-        resp = model.generate_content(
-            prompt,
-            generation_config=genai.GenerationConfig(
-                temperature=TEMPERATURE, response_mime_type="application/json"
-            )
-        )
-        return resp.text.strip()
-    return _retry_call(_do)
+    
+    # Try multiple models including legacy for compatibility
+    # Optimized: Try 'flash-latest' first as it may be 1.5 (faster/less limited) than 2.0
+    models_to_try = ["gemini-flash-latest", "gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-pro-latest"]
+    
+    # Enhanced prompt wrapper for Gemini to enforce JSON
+    gemini_prompt = prompt + "\n\nIMPORTANT: Return raw JSON only. Do not use Markdown formatting."
 
-def call_claude(prompt: str) -> str:
-    if not claude_client: return "[SKIP]"
-    def _do():
-        msg = claude_client.messages.create(
-            model=CLAUDE_MODEL,
-            max_tokens=1024,
-            messages=[{"role": "user", "content": prompt}]
-        )
-        return msg.content[0].text
-    return _retry_call(_do)
+    for model_name in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GOOGLE_API_KEY}"
+        headers = {"Content-Type": "application/json"}
+        payload = {
+            "contents": [{"parts": [{"text": gemini_prompt}]}],
+            "generationConfig": {"temperature": TEMPERATURE}
+        }
+        
+        # Internal Retry Loop for Rate Limits (429)
+        for attempt in range(MAX_RETRIES + 1):
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=30)
+                
+                if resp.status_code == 200:
+                    text = resp.json()['candidates'][0]['content']['parts'][0]['text']
+                    return clean_json_response(text)
+                
+                if resp.status_code == 429:
+                    # Rate Limit - Wait and Retry
+                    wait_time = (2 ** attempt) * 2 # Exponential backoff: 2, 4, 8s
+                    print(f"[WARN] Gemini {model_name} Rate Limit (429). Retrying in {wait_time}s...")
+                    time.sleep(wait_time)
+                    continue
+                    
+                if resp.status_code in [400, 404]:
+                     # Permanent error for this model, break internal loop to try next model
+                    print(f"[WARN] Gemini {model_name} failed ({resp.status_code}). Trying next model...")
+                    break
+                
+                resp.raise_for_status()
+                
+            except Exception as e:
+                print(f"[WARN] Gemini {model_name} Error: {e}")
+                # If it's a connection error, maybe retry? For now, break to next model
+                break
+            
+    return "[ERROR: All Gemini models failed]"
 
-def call_cohere(prompt: str) -> str:
-    if not cohere_client: return "[SKIP]"
+def call_groq(prompt: str) -> str:
+    if not groq_client: return "[SKIP]"
     def _do():
-        resp = cohere_client.chat(
-            message=prompt,
-            model=COHERE_MODEL,
-            temperature=TEMPERATURE
+        chat_completion = groq_client.chat.completions.create(
+            messages=[{"role": "user", "content": prompt}],
+            model=GROQ_MODEL,
         )
-        return resp.text
+        return clean_json_response(chat_completion.choices[0].message.content)
     return _retry_call(_do)
 
 def call_llama(prompt: str) -> str:
@@ -190,23 +263,21 @@ def call_llama(prompt: str) -> str:
     def _do():
         r = requests.post(HF_CHAT_URL, headers=headers, json=payload, timeout=60)
         r.raise_for_status()
-        return r.json()['choices'][0]['message']['content'].strip()
+        return clean_json_response(r.json()['choices'][0]['message']['content'])
     return _retry_call(_do)
 
 PROVIDERS = {
     "GPT-4o": call_gpt,
-    "Gemini-1.5": call_gemini,
-    "Claude-3.5": call_claude,
-    "Cohere-Command": call_cohere,
-    "LLaMA-3.1": call_llama
+    "Gemini": call_gemini,
+    "Groq-Llama3.3-70b": call_groq,
+    "LLaMA-3.1-8B": call_llama
 }
 
 # ---------- Evaluation Logic ----------
 def evaluate_keywords_strict(preds: List[str], truths: List[str]):
     """
     Robust comparison of extracted keywords vs Gold Values.
-    Uses 'bag of words' with stopword removal and fuzzy matching.
-    Handles JSON-structured Gold Values by flattening them.
+    Returns Precision, Recall, F1-Score ONLY.
     """
     import difflib
     
@@ -220,23 +291,24 @@ def evaluate_keywords_strict(preds: List[str], truths: List[str]):
 
     def clean_and_tokenize(text):
         text = str(text).lower()
-        # If it looks like JSON, flatten values
-        if "{" in text and "}" in text:
-            try:
-                import json
-                start = text.find("{")
-                end = text.rfind("}") + 1
-                j = json.loads(text[start:end])
-                # Combine all string values
+        # Attempt to parse as JSON first
+        try:
+            # Simple cleanup for common JSON errors
+            text_json = text.replace("'", '"')
+            if "{" in text_json:
+                start = text_json.find("{")
+                end = text_json.rfind("}") + 1
+                json_str = text_json[start:end]
+                j = json.loads(json_str)
                 combined = []
                 for k, v in j.items():
                     if isinstance(v, str): combined.append(v)
                     elif isinstance(v, list): combined.extend([str(x) for x in v])
                 text = " ".join(combined)
-            except:
-                pass
+        except:
+             # Fallback: Just tokenize the raw text if JSON fails
+             pass
         
-        # Split into words
         tokens = re.findall(r"\w+", text)
         clean_tokens = set()
         for t in tokens:
@@ -246,12 +318,10 @@ def evaluate_keywords_strict(preds: List[str], truths: List[str]):
 
     def is_match(pred_token, truth_set):
         if pred_token in truth_set: return True
-        # Substring match for longer tokens
         if len(pred_token) > 4:
             for t in truth_set:
                 if pred_token in t or t in pred_token:
                     return True
-        # Fuzzy match
         matches = difflib.get_close_matches(pred_token, truth_set, n=1, cutoff=0.85)
         return bool(matches)
 
@@ -268,7 +338,6 @@ def evaluate_keywords_strict(preds: List[str], truths: List[str]):
         
         row_fp = len(p_set) - row_tp
         
-        # FN: Truth tokens not matched
         row_fn = 0
         for t in t_set:
             if not is_match(t, p_set):
@@ -278,13 +347,11 @@ def evaluate_keywords_strict(preds: List[str], truths: List[str]):
         fp_total += row_fp
         fn_total += row_fn
 
-    # Micro-Averaged Metrics
     precision = tp_total / (tp_total + fp_total) if (tp_total + fp_total) > 0 else 0.0
     recall = tp_total / (tp_total + fn_total) if (tp_total + fn_total) > 0 else 0.0
     f1 = 2 * (precision * recall) / (precision + recall) if (precision + recall) > 0 else 0.0
     
     return {
-        "Accuracy": round(f1, 3), # F1 as Accuracy proxy
         "Precision": round(precision, 3),
         "Recall": round(recall, 3),
         "F1-Score": round(f1, 3)
@@ -292,107 +359,69 @@ def evaluate_keywords_strict(preds: List[str], truths: List[str]):
 
 # ---------- Reporting & Visualization ----------
 def generate_viz_and_report(metrics_df: pd.DataFrame):
-    import matplotlib.pyplot as plt
-    from math import pi
-    
     if not os.path.exists("plots"): os.makedirs("plots")
     
-    # 1. Bar Chart
+    # 1. Bar Chart - Best Technique per Model
+    best_per_model = metrics_df.loc[metrics_df.groupby("Model")["F1-Score"].idxmax()]
+    
     plt.figure(figsize=(10, 6))
-    bar_df = metrics_df.set_index("Model")[["Precision", "Recall", "F1-Score"]]
-    bar_df.plot(kind="bar", color=["#4c72b0", "#55a868", "#c44e52"], edgecolor="black")
-    plt.title("Model Performance Comparison")
+    bar_data = best_per_model.set_index("Model")[["Precision", "Recall", "F1-Score"]]
+    bar_data.plot(kind="bar", color=["#4c72b0", "#55a868", "#c44e52"], edgecolor="black", rot=0)
+    plt.title("Best Model Performance (F1-Optimized)")
     plt.ylabel("Score")
     plt.ylim(0, 1.05)
     plt.grid(axis='y', linestyle='--', alpha=0.5)
-    plt.legend(loc='upper right')
+    
+    # LEGEND MOVED TO BOTTOM AS REQUESTED
+    plt.legend(loc='upper center', bbox_to_anchor=(0.5, -0.15), ncol=3)
+    
     plt.tight_layout()
-    plt.savefig("plots/model_comparison_bar.png")
+    plt.savefig("plots/best_model_performance.png")
     plt.close()
     
-    # 2. Radar Chart
-    labels = ["Precision", "Recall", "F1-Score"]
-    num_vars = len(labels)
-    angles = [n / float(num_vars) * 2 * pi for n in range(num_vars)]
-    angles += angles[:1]
+    # 2. Technique Comparison Chart
+    plt.figure(figsize=(14, 11)) 
+    pivot_df = metrics_df.pivot(index="Model", columns="Technique", values="F1-Score")
+    pivot_df.plot(kind="bar", edgecolor="black", rot=30) 
+    plt.title("Impact of Prompting Techniques (F1-Score)")
+    plt.ylabel("F1-Score")
+    plt.ylim(0, 1.05)
+    plt.grid(axis='y', linestyle='--', alpha=0.5)
     
-    plt.figure(figsize=(8, 8))
-    ax = plt.subplot(111, polar=True)
-    plt.xticks(angles[:-1], labels)
+    # Bottom margin optimized to contain legend
+    plt.subplots_adjust(bottom=0.35)
     
-    colors = ['b', 'r', 'g', 'm', 'c']
-    for idx, row in metrics_df.iterrows():
-        values = row[labels].values.flatten().tolist()
-        values += values[:1]
-        ax.plot(angles, values, linewidth=1, label=row['Model'])
-        ax.fill(angles, values, alpha=0.1)
+    # Legend centered safely (Raised slightly to avoid bottom cutoff)
+    plt.legend(title="Technique", loc='upper center', bbox_to_anchor=(0.5, -0.22), ncol=4)
     
-    plt.title("Model Capability Radar")
-    plt.legend(loc='upper right', bbox_to_anchor=(1.1, 1.1))
-    plt.savefig("plots/model_comparison_radar.png")
+    plt.savefig("plots/technique_comparison.png")
     plt.close()
-    
-    # 3. Markdwon Report
-    best_model = metrics_df.loc[metrics_df['F1-Score'].idxmax()]
-    report = f"""# Comparative Analysis of LLMs for Academic Information Extraction
 
-**Date:** {time.strftime("%Y-%m-%d")}
-**Evaluation Method:** Strict Keyword Matching (Bag-of-Words) against Gold Standard JSON
-
-## 1. Executive Summary
-This study evaluates five state-of-the-art LLMs (GPT-4o, Gemini 1.5, Claude 3.5, Cohere, LLaMA 3.1) in extracting academic metadata.
-
-**Finding:** **{best_model['Model']}** achieved the highest F1-Score of **{best_model['F1-Score']}**.
-
-## 2. Results Comparison
-{metrics_df.to_markdown(index=False)}
-
-## 3. Visualizations
-![Bar Chart](plots/model_comparison_bar.png)
-![Radar Chart](plots/model_comparison_radar.png)
-
-## 4. Conclusion
-{best_model['Model']} demonstrated superior capability. The semantic overlap analysis shows that while all models extract relevant terms, precision varies significantly against the gold standard.
-"""
-    with open("Final_Research_Report.md", "w") as f:
-        f.write(report)
-    print("Generated Final_Research_Report.md and Plots.")
+    print("Generated plots in /plots folder.")
 
 # ---------- Main Pipeline ----------
 def main():
-    print("=== Final Academic Extraction Pipeline ===")
+    print("=== Updated Academic Extraction Pipeline (Groq Enabled) ===")
     
-    # 1. Load Data
-    if not os.path.exists(DATASET_PATH):
-        print(f"ERROR: Dataset {DATASET_PATH} not found.")
-        return
-    
-    # 1. Load Data
     if not os.path.exists(DATASET_PATH):
         print(f"ERROR: Dataset {DATASET_PATH} not found.")
         return
     
     try:
         xl = pd.ExcelFile(DATASET_PATH)
-        # Prefer 'Annotated_Data' or similar
         sheet_name = next((s for s in xl.sheet_names if "annotated" in s.lower() or "data" in s.lower()), xl.sheet_names[0])
-        if "documentation" in sheet_name.lower() and len(xl.sheet_names) > 1:
-            # Avoid documentation sheet if possible
-            for s in xl.sheet_names:
-                if "documentation" not in s.lower():
-                    sheet_name = s
-                    break
+        for s in xl.sheet_names:
+            if "documentation" not in s.lower():
+                sheet_name = s
+                break
         
         print(f"Loading Sheet: {sheet_name}")
         df = pd.read_excel(DATASET_PATH, sheet_name=sheet_name)
         
-        # Detect Columns
         df.columns = [str(c).strip() for c in df.columns]
         abstract_col = next((c for c in df.columns if "abstract" in c.lower()), None)
-        # Fallback for abstract: look for long text
         if not abstract_col:
-             # Heuristic: Column with usually long strings
-             lens = df.applymap(lambda x: len(str(x))).mean()
+             lens = df.map(lambda x: len(str(x))).mean()
              abstract_col = lens.idxmax()
              
         truth_col = next((c for c in df.columns if any(x in c.lower() for x in ["gold", "truth", "keyword"])), None)
@@ -407,60 +436,81 @@ def main():
         print("CRITICAL ERROR: No Gold Values column found!")
         return
 
-    # Limit rows
     if MAX_ROWS > 0:
         df = df.head(MAX_ROWS)
+        print(f"DEBUG: Running on first {MAX_ROWS} rows only.")
     
     results = []
+    TECHNIQUES = [
+        "Zero-Shot", 
+        "Persona", 
+        "Few-Shot", 
+        "Chain-of-T",
+        "Per + Z-S",
+        "Per + F-S",
+        "Per + C-o-T",
+        "F-S + C-o-T"
+    ]
     
-    # 2. Process
-    print(f"Processing {len(df)} records with {len(PROVIDERS)} models...")
+    print(f"Processing {len(df)} records with {len(PROVIDERS)} models x {len(TECHNIQUES)} techniques...")
+    
     for idx, row in df.iterrows():
         abstract = str(row[abstract_col])
         truth = str(row[truth_col])
         
-        rec = {"Abstract": abstract, "Gold Values": truth}
-        prompt = build_prompt(abstract)
-        
-        for name, func in PROVIDERS.items():
-            print(f"  > Row {idx+1}: Calling {name}...")
-            resp = func(prompt)
-            rec[name] = resp
+        for tech in TECHNIQUES:
+            prompt = build_prompt(abstract, tech)
             
-        results.append(rec)
+            for name, func in PROVIDERS.items():
+                print(f"  > Row {idx+1} | {tech} | {name}...")
+                resp = func(prompt)
+                
+                res_item = {
+                    "RowID": idx,
+                    "Abstract": abstract, 
+                    "Gold Values": truth,
+                    "Model": name,
+                    "Technique": tech,
+                    "Extraction": resp
+                }
+                results.append(res_item)
     
     # 3. Save Raw Results
     res_df = pd.DataFrame(results)
     res_df.to_excel("final_extraction_results.xlsx", index=False)
     
-    # 4. Evaluate & Report
+    # 4. Evaluate
     eval_metrics = []
     
-    for name in PROVIDERS.keys():
-        preds = res_df[name].fillna("").astype(str).tolist()
-        truths = res_df["Gold Values"].fillna("").astype(str).tolist()
+    # Group by Model + Technique
+    grouped = res_df.groupby(["Model", "Technique"])
+    
+    for (model, tech), group in grouped:
+        preds = group["Extraction"].fillna("").astype(str).tolist()
+        truths = group["Gold Values"].fillna("").astype(str).tolist()
         
         m = evaluate_keywords_strict(preds, truths)
-        m["Model"] = name
+        m["Model"] = model
+        m["Technique"] = tech
         eval_metrics.append(m)
     
     metrics_df = pd.DataFrame(eval_metrics)
-    metrics_df = metrics_df[["Model", "Accuracy", "Precision", "Recall", "F1-Score"]]
+    metrics_df = metrics_df[["Model", "Technique", "Precision", "Recall", "F1-Score"]]
     
-    print("\n" + "="*40)
-    print("MATCHING LOGIC: Keywords ONLY vs Gold Values")
-    print("="*40)
-    print(metrics_df.to_markdown(index=False))
+    print("\n" + "="*60)
+    print("EVALUATION RESULTS (Precision, Recall, F1 -- NO Accuracy)")
+    print("="*60)
+    try:
+        print(metrics_df.sort_values(by=["Model", "Technique"]).to_markdown(index=False))
+    except (ImportError, AttributeError):
+        print(metrics_df.sort_values(by=["Model", "Technique"]))
     
-    # Save Metrics
     metrics_df.to_excel("final_metrics.xlsx", index=False)
-    metrics_df.to_csv("evaluated_results_multi.csv", index=False)
-    metrics_df.to_excel("evaluated_results_multi.xlsx", index=False)
-    print("Saved metrics to csv/xlsx.")
+    metrics_df.to_csv("final_metrics.csv", index=False)
     
     # 5. Conclusion & Viz
     generate_viz_and_report(metrics_df)
-    print("="*40)
+    print("="*60)
 
 if __name__ == "__main__":
     main()

@@ -6,5 +6,4 @@ matplotlib
 google-generativeai
 requests
 python-dotenv
-anthropic
-cohere
+groq
