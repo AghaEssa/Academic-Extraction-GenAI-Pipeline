@@ -1,4 +1,4 @@
-# 🔬 Academic Extraction & GenAI Model Comparison (v2)
+# 🔬 NLP-Academic Extraction & GenAI Model Comparison (v2)
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![OpenAI](https://img.shields.io/badge/API-OpenAI-green.svg)](https://openai.com/)
